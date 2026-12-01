@@ -42,6 +42,7 @@ from scripts.bsrn_download_check import (  # noqa: E402
     DASHBOARD_RESPONSIVE_CSS,
     DASHBOARD_SCRIPT,
     LOGO_SVG,
+    AUTHOR_LOGO_HTML,
     attach_reference_id_status,
     current_decision_state,
     dashboard_status_kind,
@@ -519,6 +520,7 @@ def render_dashboard() -> str:
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>
       Refresh
     </a>
+    {AUTHOR_LOGO_HTML}
   </header>
   <div class="layout">
     <aside class="sidebar">

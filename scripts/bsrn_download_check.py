@@ -9,6 +9,7 @@ existing BSRN Toolbox ingestor/converter for LR0001-LR0009 metadata exports.
 from __future__ import annotations
 
 import argparse
+import base64
 import calendar
 import csv
 import configparser
@@ -1835,6 +1836,19 @@ LOGO_SVG = (
     "</svg>"
 )
 
+
+def _author_logo_html() -> str:
+    """Return the 'by Amelie' logo as an inline <img>, or '' if the asset is missing."""
+    logo_path = PROJECT_ROOT / "assets" / "by-amelie-logo.png"
+    try:
+        encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+    except OSError:
+        return ""
+    return f'<img class="author-logo" src="data:image/png;base64,{encoded}" alt="by Amelie">'
+
+
+AUTHOR_LOGO_HTML = _author_logo_html()
+
 DASHBOARD_CSS = r"""
     :root {
       color-scheme: light;
@@ -1884,6 +1898,7 @@ DASHBOARD_CSS = r"""
     .topbar { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 10px 20px; background: var(--card); border-bottom: 1px solid var(--line); z-index: 10; }
     .brand { display: flex; align-items: center; gap: 12px; }
     .logo { width: 44px; height: 28px; flex: 0 0 auto; }
+    .author-logo { height: 36px; width: auto; flex: 0 0 auto; }
     .title { font-weight: 700; font-size: 16px; letter-spacing: .01em; white-space: nowrap; }
     .workspace { color: var(--muted); font-size: 12px; }
     .global-links { display: flex; flex-wrap: wrap; gap: 2px; }
@@ -2670,6 +2685,7 @@ def write_run_index(run_dirs: dict[str, Path], statuses: list[JobStatus], dashbo
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>
       Refresh
     </a>
+    """ + AUTHOR_LOGO_HTML + """
   </header>
   <div class="layout">
     <aside class="sidebar">

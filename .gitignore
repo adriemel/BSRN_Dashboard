@@ -37,3 +37,6 @@ desktop.ini
 
 # Built Claude skill zip (upload artifact, not source).
 skill/dist/
+
+# Local copies of original dataset versions for skill tests (BSRN-1.0 data, not redistributed).
+skill/tests/fixtures/

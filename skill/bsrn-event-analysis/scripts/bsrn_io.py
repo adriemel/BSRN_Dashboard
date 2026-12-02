@@ -85,6 +85,18 @@ def station(code_or_name: str, refresh: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------- PANGAEA
+def title_matches_station(title: str, name: str, ym: str) -> bool:
+    """PANGAEA titles use a short station name ('... at station Selegua (2026-07)', '... at Concordia Station
+    (2022-03)'), the station table a long one ('Selegua, Mexico Solarimetric Station', 'Concordia Station, Dome C').
+    Match if the title's station part equals the full name, the part before the first comma, or vice versa."""
+    m = re.search(r"\b(?:at|from)\s+(?:station\s+)?(.+?)\s*\(" + re.escape(ym) + r"\)", title, re.I)
+    if not m:
+        return False
+    t = _norm(m.group(1))
+    names = {_norm(name), _norm(name.split(",")[0])}
+    return any(t == n or (n and (t.startswith(n + " ") or n.startswith(t + " "))) for n in names if n)
+
+
 def search_pangaea(st: dict, year: int, month: int, count: int = 30) -> list[dict]:
     """All PANGAEA datasets of a station for one month: [{doi, title, kind}]."""
     ym = f"{year:04d}-{month:02d}"
@@ -99,7 +111,7 @@ def search_pangaea(st: dict, year: int, month: int, count: int = 30) -> list[dic
         for r in res.get("results", []):
             m = re.search(r"</strong>\s*(.*?)</a>", r["html"], re.S)
             title = re.sub(r"<.*?>", "", m.group(1)).strip() if m else ""
-            if f"({ym})" in title and _norm(st["name"]) in _norm(title):
+            if f"({ym})" in title and title_matches_station(title, st["name"], ym):
                 out.append({"doi": r["URI"].replace("doi:", ""), "title": title})
         if out:
             break
@@ -176,7 +188,7 @@ def load_pangaea_tab(path: Path) -> tuple[pd.DataFrame, dict]:
     meta = {"source": "pangaea", "file": str(path)}
     m = re.search(r"Citation:\t(.*?)\n", head)
     meta["citation"] = m.group(1).strip().rstrip(",") if m else ""
-    m = re.search(r"https://doi.org/(10\.1594/PANGAEA\.\d+)", meta["citation"])
+    m = re.search(r"https://doi\.(?:org|pangaea\.de)/(10\.1594/PANGAEA\.\d+)", meta["citation"])
     meta["doi"] = m.group(1) if m else ""
     m = re.search(r"\nComment:\t(.*?)\n(?=\S)", head, re.S)
     meta["dataset_comment"] = m.group(1).strip() if m else ""

@@ -15,8 +15,10 @@ Online (fetches published months from PANGAEA, no data stored in the repo):
   4. five station-months from the event log WITHOUT tracker problems must not produce
      tracker 'confirmed'/'probable' days or any 'remove' action
   5. known clear-sky closure steps must be found (RUN 2025 post-cyclone, GOB 10 Aug 2026)
-
-Add a positive tracker case (e.g. SEL Jul-Sep 2026) to ONLINE_CASES once it is published.
+  6. positive tracker case SEL 2026-07 (PANGAEA.998422, version of 2026-12-02): whole tracker off the sun on
+     clear mornings, capture at ~30 deg elevation; these days must come out 'confirmed'.
+     A reprocessed version with the off-sun minutes removed will (correctly) fail this case: then replace it
+     by a local copy of the original version or drop it.
 """
 
 from __future__ import annotations
@@ -39,14 +41,17 @@ UPSTREAM_QC = PROJECT_ROOT / "tools" / "qc-graphs" / "bsrn_qc.py"
 VENDORED = SKILL_SCRIPTS / "vendor" / "bsrn_dat_parser.py"
 FIXTURE = PROJECT_ROOT / "input" / "tat0426.dat"
 
-# station, start, end (exclusive), expected closure steps: (series, between, sign) that must be present
+# station, start, end (exclusive), expected closure steps: (series, between, sign) that must be present,
+# expected 'confirmed' tracker days (exact set; empty = clean month, no confirmed/probable/remove allowed)
+SEL_CONFIRMED = ["2026-07-23", "2026-07-24", "2026-07-26", "2026-07-29", "2026-07-31"]
 ONLINE_CASES = [
-    ("GOB", "2026-08-01", "2026-09-01", [("PM", "2026-08-09 / 2026-08-10", +1)]),  # GOB_20260813_event.md
-    ("GIM", "2026-07-01", "2026-08-01", []),  # smoke; dataset without sd columns (used to crash)
-    ("PAR", "2026-08-01", "2026-09-01", []),  # convective showers
-    ("IZA", "2026-08-01", "2026-09-01", []),  # eclipse, dust
+    ("GOB", "2026-08-01", "2026-09-01", [("PM", "2026-08-09 / 2026-08-10", +1)], []),  # GOB_20260813_event.md
+    ("GIM", "2026-07-01", "2026-08-01", [], []),  # smoke; dataset without sd columns (used to crash)
+    ("PAR", "2026-08-01", "2026-09-01", [], []),  # convective showers
+    ("IZA", "2026-08-01", "2026-09-01", [], []),  # eclipse, dust
     ("RUN", "2025-02-15", "2025-03-15", [("AM", "2025-02-21 / 2025-03-02", +1),   # post-cyclone DIR deficit
-                                          ("AM", "2025-03-05 / 2025-03-06", -1)]),  # realignment/cleaning 6 Mar
+                                          ("AM", "2025-03-05 / 2025-03-06", -1)], []),  # realignment/cleaning 6 Mar
+    ("SEL", "2026-07-01", "2026-08-01", [], SEL_CONFIRMED),  # positive case: tracker off the sun
 ]
 
 
@@ -127,6 +132,24 @@ def test_csv_export_merge() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_pangaea_title_matching() -> None:
+    sys.path.insert(0, str(SKILL_SCRIPTS))
+    import bsrn_io  # noqa: E402
+
+    cases = [  # PANGAEA titles use short names, the station table long ones (SEL, DOM were not found)
+        ("Basic and other measurements of radiation at station Selegua (2026-07)", "Selegua, Mexico Solarimetric Station", True),
+        ("Ultra-violet measurements from station Selegua (2026-07)", "Selegua, Mexico Solarimetric Station", True),
+        ("Basic and other measurements of radiation at Concordia Station (2026-07)", "Concordia Station, Dome C", True),
+        ("Basic measurements of radiation at station Granite Island (2026-07)", "Granite Island", True),
+        ("Basic and other measurements of radiation at station Lindenberg (2026-07)", "Lin", False),
+        ("Basic and other measurements of radiation at station Payerne (2026-07)", "Selegua, Mexico Solarimetric Station", False),
+        ("Basic and other measurements of radiation at station Selegua (2026-08)", "Selegua, Mexico Solarimetric Station", False),
+    ]
+    for title, name, expected in cases:
+        got = bsrn_io.title_matches_station(title, name, "2026-07")
+        assert got == expected, f"title_matches_station({title!r}, {name!r}) = {got}, expected {expected}"
+
+
 def _read_tsv(path: Path) -> pd.DataFrame:
     """scan_period writes an empty table as a bare newline."""
     try:
@@ -141,7 +164,7 @@ def test_online_station_months() -> None:
     import subprocess
 
     failures = []
-    for code, start, end, steps in ONLINE_CASES:
+    for code, start, end, steps, confirmed in ONLINE_CASES:
         out = Path(tempfile.mkdtemp(prefix=f"skill_scan_{code}_"))
         try:
             r = subprocess.run([sys.executable, str(scan), "--station", code, "--start", start, "--end", end,
@@ -150,11 +173,16 @@ def test_online_station_months() -> None:
                 failures.append(f"{code}: scan failed: {r.stderr.strip().splitlines()[-1:] or r.stdout[-300:]}")
                 continue
             days = _read_tsv(out / "tracker_days.tsv")
-            bad = days[days["class"].isin(["confirmed", "probable"])] if len(days) else days
-            if len(bad):
-                failures.append(f"{code}: tracker false positives on {', '.join(bad.local_day)}")
+            if confirmed:
+                got = sorted(days.loc[days["class"] == "confirmed", "local_day"]) if len(days) else []
+                if got != sorted(confirmed):
+                    failures.append(f"{code}: confirmed tracker days {got}, expected {sorted(confirmed)}")
+            else:
+                bad = days[days["class"].isin(["confirmed", "probable"])] if len(days) else days
+                if len(bad):
+                    failures.append(f"{code}: tracker false positives on {', '.join(bad.local_day)}")
             rc = _read_tsv(out / "removal_candidates.tsv")
-            if len(rc):
+            if len(rc) and not confirmed:
                 if (rc.action == "remove").any():
                     failures.append(f"{code}: {int((rc.action == 'remove').sum())} 'remove' rows on a clean month")
             found = _read_tsv(out / "closure_steps.tsv")
@@ -174,7 +202,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--online", action="store_true", help="also run PANGAEA station-month checks")
     a = ap.parse_args()
-    tests = [test_vendored_parser_in_sync, test_qc_port_matches_dashboard, test_csv_export_merge]
+    tests = [test_vendored_parser_in_sync, test_qc_port_matches_dashboard, test_csv_export_merge,
+             test_pangaea_title_matching]
     if a.online:
         tests.append(test_online_station_months)
     failed = 0

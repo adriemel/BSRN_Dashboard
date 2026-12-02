@@ -13,7 +13,7 @@ Turn "something happened at station X on day Y" into (1) a defensible diagnosis 
 Need: station, UTC window, phenomenon (if known). If the station is given as a place, resolve it with `python scripts/bsrn_io.py <name> <year> <month>` (prints station metadata and the PANGAEA datasets for that month). If the window is unclear, start with the whole UTC day plus the preceding evening; narrow later. Ask only if station or date is genuinely ambiguous.
 
 ### 2. Get the data
-- If the user uploaded files (CSV exports `*_LR0100_*.csv` + `*_LR0300_*.csv`, a PANGAEA `.tab`, or a station-to-archive `xxxMMYY.dat(.gz)`), pass them with `--files`.
+- If the user uploaded files (CSV exports `*_LR0100_*.csv` + `*_LR0300_*.csv`, a PANGAEA `.tab`, or a station-to-archive `xxxMMYY.dat(.gz)`), pass them with `--files`. CSV exports for several months can be passed together; add `--offline` to use only the files (reference months missing from the files are then skipped, a missing event month stops the run).
 - Otherwise the scripts search PANGAEA ("Basic and other measurements of radiation at station <name> (YYYY-MM)") and download the textfile. BSRN data on PANGAEA is open; no token needed.
 - If the month is not on PANGAEA yet, the script stops with a clear message: ask the user for the .dat or CSV exports. Neighbouring months (for reference days) are fetched when available and skipped silently when not.
 - The `.dat` parser is vendored from the user's BSRN_Dashboard repo (`scripts/vendor/`); if it fails on an unusual file, say so and ask for CSV exports.
@@ -36,6 +36,13 @@ Read `diagnostics.md` fully. It contains:
 - moisture/cloud context including hours before the window: RH, T2, effective emissivity LWD/σT⁴
 
 Then dig further with your own pandas on `data.pkl` (full loaded period, solar geometry and QC columns included) wherever the summary raises a question. Typical follow-ups: minute-level table around a step; same clock time on neighbouring days; sd/min/max channels; DIR vs DIF timing; albedo change; day-to-day comparison of a suspicious feature to test "recurring vs one-off". `references/signatures.md` lists discriminating tests per phenomenon: read it before concluding.
+
+### 3b. Period scans (QC sweeps over weeks or months)
+When the request is a sweep rather than one event ("find all tracker problems in Jul-Sep", "what would you remove in April"), run `scan_period.py` first, then analyze_event.py on the windows it points to:
+```bash
+python scan_period.py --station SEL --start 2026-07-01 --end 2026-10-01 [--files ...] [--offline] --out /home/claude/<code>_scan
+```
+Read `summary.md`. Outputs are **candidates**: check each against `mornings_*.png` and the minute data before recommending anything. Only day class `confirmed` (off-sun proof plus a capture step) is a removal candidate; `probable` (proof minutes, no capture step) is suspect, because thin cloud can mimic it. The summary says which tests could not run (PANGAEA datasets have no 1-min min/max; some have no sd). Closure steps of alternating sign are usually aerosol, not instruments. Days are local solar days (UTC + lon/15 h). Use `--offline` with user files so the scripts never mix in PANGAEA versions of the same months.
 
 ### 4. Research the synoptic and physical context
 Always do this, with web search, before writing the verdict. The station is worldwide, so sources and search language depend on the region: read `references/weather_context.md` and pick the right national service, regional press language, and event-specific sources (NHC/JTWC/JMA/IMD/BoM/RSMC La Réunion for cyclones, CAMS/AERONET/MODIS for dust and smoke, VAAC/GVP for volcanoes, NASA/timeanddate for eclipse geometry). Search for the specific date in the local language; get the day before as well, since overnight conditions often explain morning artifacts. Cite what you retrieve.

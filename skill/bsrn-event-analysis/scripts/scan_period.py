@@ -45,13 +45,15 @@ import bsrn_io  # noqa: E402
 from bsrn_qc_port import run_qc, solar_auxiliary  # noqa: E402
 
 # Thresholds (documented in summary.md)
-SZA_EVID = 80.0        # deg: evidence minutes only below this SZA (low-sun false positives above)
+SZA_EVID = 70.0        # deg: evidence minutes only below this SZA (overcast diffuse exceeds 1.5 DIFcs at SZA 75-80, RUN 18 Feb 2025)
+KCS_OFF = 0.85         # SWD / clear-sky SWD at or above: beam must be reaching the pyranometers (thin stratus reaches 0.63-0.77, GOB Aug 2026)
 FD_OFF = 0.90          # DIF/SWD at or above: shading ball not shading
 DIR_OFF = 0.35         # DIR below this fraction of clear-sky DIR: pyrheliometer not on the sun
 DIR_ON = 0.50          # DIR above this fraction of clear-sky DIR (with DIF/SWD < 0.7): tracking
 MIN_PROOF = 10         # off-sun proof minutes needed for an episode
 ENVELOPE = 1.15        # SWD above this times clear-sky SWD while smooth: non-physical candidate
 ENV_MIN = 30           # minutes
+STEP_THR = 0.01        # persistent clear-sky closure step (3-day medians, windows must not overlap)
 
 
 def load(code, start, end, files, offline):
@@ -104,8 +106,11 @@ def clear_sky(df):
 
 def tracker_evidence(df):
     fd = df.DIF / df.SWD
-    sun = (((df.SWD >= 0.5 * df.DIRcs * df.Mu0 + 1.5 * df.DIFcs) |
-            (df.SWD_max >= 0.8 * df.DIRcs * df.Mu0 + 1.5 * df.DIFcs)) & (df.SZA < SZA_EVID))
+    swdcs = df.DIRcs * df.Mu0 + df.DIFcs
+    smooth = df.SWD_sd < 0.02 * df.SWD + 2
+    # beam on the pyranometers: SWD near clear-sky AND smooth (thin or breaking cloud gives DIF = SWD at
+    # 0.6-0.8 of clear-sky SWD with variable SWD); or a 1-min SWD maximum at clear-sky level
+    sun = ((((df.SWD >= KCS_OFF * swdcs) & smooth) | (df.SWD_max >= 0.95 * swdcs)) & (df.SZA < SZA_EVID))
     off = (fd >= FD_OFF) & (df.DIR < DIR_OFF * df.DIRcs) & sun & (df.SWD > 50)
     on = (df.DIR >= DIR_ON * df.DIRcs) & (fd < 0.7) & (df.SZA < 85)
     ev = pd.Series(np.where(off, -1, np.where(on, 1, 0)), index=df.index)
@@ -244,7 +249,9 @@ def handling(df):
     m2 = (d.DIF_min < 0.5 * d.DIF) & (d.DIF > 80) & (d.DIR_min > 0.95 * d.DIR) & (d.DIR > 300)  # DIF dome touched
     m3 = (d.DIF > 0.9 * d.SWD) & (d.DIR.isna()) & (d.SWD > 0.8 * (d.DIRcs * d.Mu0 + d.DIFcs)) & (d.SWD_sd < 5)
     lw = df.LWD - df.LWD.rolling(31, center=True, min_periods=10).median()
-    m4 = lw.abs() > 20
+    # cloud passages move LWD by tens of W/m2 within minutes (IZA 27 Aug 2026): require a steady clear beam
+    clearbeam = (df.SZA < 80) & (df.DIR > 0.7 * df.DIRcs) & (df.DIR_sd < 5)
+    m4 = (lw.abs() > 20) & clearbeam.rolling(11, center=True, min_periods=6).min().astype(bool)
     for name, m, par in [("DIR 1-min collapse with SWD steady", m1, "DIR"),
                          ("DIF 1-min collapse with beam steady", m2, "DIF"),
                          ("DIF unshaded in clear sky while DIR missing (maintenance)", m3, "DIF"),
@@ -284,26 +291,39 @@ def outages(df, chans=("SWD", "DIR", "DIF", "LWD", "T2", "RH", "P"), min_chans=3
     return pd.DataFrame(rows)
 
 
-def closure_steps(clo, thr=0.015):
-    """Day-to-day jumps in the AM and PM median closure that persist (median of 3 days before vs after)."""
+def closure_steps(clo, thr=STEP_THR, w=3):
+    """Day-to-day jumps in the AM and PM median closure that persist (median of w valid days before vs after).
+    Tested on known steps: RUN 2/6 Mar 2025 (+0.039/-0.035), GOB 10 Aug 2026 (+0.011). Aerosol episodes
+    (dust: circumsolar light in DIR) also shift clear-sky closure by ~0.02 with alternating sign (IZA Aug 2026)."""
     rows = []
     for col in ("median_AM", "median_PM"):
         if col not in clo:
             continue
         n = clo[col.replace("median", "count")]
         x = clo[col][n >= 20].dropna()
-        for i in range(3, len(x) - 2):
-            before, after = x.iloc[i - 3:i].median(), x.iloc[i:i + 3].median()
-            if abs(after - before) >= thr:
-                rows.append(dict(series=col[-2:], between=f"{x.index[i - 1]} / {x.index[i]}",
+        for i in range(w, len(x) - w + 1):
+            b, a = x.iloc[i - w:i], x.iloc[i:i + w]
+            before, after = b.median(), a.median()
+            # persistent: the two windows do not overlap
+            if abs(after - before) >= thr and (a.min() > b.max() or a.max() < b.min()):
+                rows.append(dict(series=col[-2:], pos=i, between=f"{x.index[i - 1]} / {x.index[i]}",
                                  before=round(before, 3), after=round(after, 3), change=round(after - before, 3)))
     r = pd.DataFrame(rows)
-    return r.drop_duplicates("between") if len(r) else r
+    if not len(r):
+        return r
+    r = r.drop_duplicates(["series", "between"])
+    # keep the largest change of runs of consecutive candidates
+    r = r.reset_index(drop=True)
+    r["_grp"] = (r.series != r.series.shift()) | (r.pos.diff() != 1)
+    r["_grp"] = r["_grp"].cumsum()
+    r = r.loc[r.groupby("_grp").change.apply(lambda c: c.abs().idxmax())]
+    return r.drop(columns=["_grp", "pos"])
 
 
 def removal_candidates(D, E, env, hnd):
     rows = []
-    cmap = {"confirmed": ("remove", "high"), "probable": ("remove", "medium"),
+    # only a capture step proves the tracker was off; proof minutes alone can still be thin cloud
+    cmap = {"confirmed": ("remove", "high"), "probable": ("flag_suspect", "medium"),
             "unverifiable (cloud), neighbours affected": ("flag_suspect", "low"), "minor": ("flag_suspect", "low")}
     for _, r in D.iterrows():
         if r["class"] not in cmap or r.first_tracked_utc == "none" and r["class"] != "probable":
@@ -432,7 +452,14 @@ def main():
     loc = df.index + shift
     df["lday"] = loc.date
     df["solar_hour"] = loc.hour + loc.minute / 60
-    for c in ["SWD_sd", "DIR_sd", "DIF_sd", "SWD_min", "SWD_max", "DIR_min", "DIF_min"]:
+    missing_stats = [c for c in ["SWD_sd", "DIR_sd", "DIF_sd", "LWD_sd", "SWD_min", "SWD_max", "DIR_min", "DIF_min"]
+                     if c not in df or df[c].notna().mean() < 0.5]
+    for c in ["SWD", "DIR", "DIF", "LWD"]:
+        sd = c + "_sd"
+        if sd in missing_stats:
+            # no sd delivered ("Basic measurements" datasets): proxy = mean abs 1-min change over 3 min
+            df[sd] = df[c].diff().abs().rolling(3, center=True, min_periods=2).mean()
+    for c in ["SWD_min", "SWD_max", "DIR_min", "DIF_min"]:
         if c not in df:
             df[c] = np.nan
     df["DIRcs"], df["DIFcs"], fit = clear_sky(df)
@@ -466,7 +493,10 @@ def main():
     acq = steps[steps.kind == "ACQUIRE"]
     lines = [f"# Period scan {st['code']} {start:%Y-%m-%d} to {end:%Y-%m-%d} UTC", "",
              f"Station {lat:.3f}, {lon:.3f}; local solar day = UTC {lon / 15:+.1f} h. Source: {meta.get('source', '')} {meta.get('doi', '')}",
-             f"Clear-sky DIR fit: {fit}", "",
+             f"Clear-sky DIR fit: {fit}",
+             (f"Statistics columns not delivered: {', '.join(missing_stats)}. sd replaced by a 3-min |change| proxy; "
+              "tests needing 1-min min/max (SWD_max beam evidence, DIR/DIF collapse handling, daylight SWD minima) did not run."
+              if missing_stats else "All sd/min/max columns present."), "",
              "## Tracker", "",
              f"Day classes: {vc}",
              f"Median solar elevation at first tracked minute on days without off-sun proof: {base:.1f} deg",
@@ -478,7 +508,7 @@ def main():
              "the morning sun crosses the same azimuth band.", "",
              "## Closure (clear sky, per local day, AM/PM)", "",
              "Look for steps (calibration, cleaning, realignment) and slow drifts. See closure_daily.tsv.",
-             "Persistent steps >= 0.015 (3-day medians):", csteps.to_string(index=False) if len(csteps) else "none",
+             f"Persistent steps >= {STEP_THR} (3-day medians, non-overlapping). Steps of alternating sign are usually aerosol (dust changes circumsolar light in DIR): check AOD before calling them instrument steps:", csteps.to_string(index=False) if len(csteps) else "none",
              f"Period median AM {clo.get('median_AM', pd.Series(dtype=float)).median():.3f}, "
              f"PM {clo.get('median_PM', pd.Series(dtype=float)).median():.3f}" if len(clo) else "No clear minutes.", "",
              "## Outages (>= 3 channels missing >= 30 min)", "",
@@ -493,8 +523,8 @@ def main():
              f"{len(rem)} rows in removal_candidates.tsv (tab separated). These are CANDIDATES: review each against the "
              "figures, reclassify cloud cases, and add instrument problems the scan cannot see (e.g. outages of other channels).", "",
              "## Thresholds", "",
-             f"evidence SZA < {SZA_EVID}; off-sun: DIF/SWD >= {FD_OFF}, DIR < {DIR_OFF} DIRcs, SWD >= 0.5 DIRcs cosZ + 1.5 DIFcs "
-             f"(or SWD_max >= 0.8 DIRcs cosZ + 1.5 DIFcs); on-sun: DIR >= {DIR_ON} DIRcs and DIF/SWD < 0.7; "
+             f"evidence SZA < {SZA_EVID}; off-sun: DIF/SWD >= {FD_OFF}, DIR < {DIR_OFF} DIRcs, SWD >= {KCS_OFF} SWDcs and smooth "
+             f"(or SWD_max >= 0.95 SWDcs); day class 'probable' (proof minutes, no capture step) is flag_suspect only; on-sun: DIR >= {DIR_ON} DIRcs and DIF/SWD < 0.7; "
              f"episode >= {MIN_PROOF} proof minutes; envelope {ENVELOPE} x clear-sky SWD for >= {ENV_MIN} min with SWD_sd < 5."]
     (out / "summary.md").write_text("\n".join(lines))
     print("\n".join(lines))

@@ -48,19 +48,25 @@ def months_between(a: pd.Timestamp, b: pd.Timestamp):
     return [(p.year, p.month) for p in m]
 
 
-def load(code, start, end, files, ref_days):
-    """Load all months needed for window +/- ref_days. Files cover only their own month(s)."""
+def load(code, start, end, files, ref_days, offline=False):
+    """Load all months needed for window +/- ref_days. Files cover only their own month(s).
+    offline: never contact PANGAEA; use only the months the files contain."""
     frames, metas, st = [], [], None
     if files:
         df, meta, st = bsrn_io.get_month(code, start.year, start.month, files)
         frames.append(df); metas.append(meta)
-        covered = {(t.year, t.month) for t in [df.index.min(), df.index.max()]}
+        covered = set(zip(df.index.year, df.index.month))
     else:
         covered = set()
     want = months_between(start - pd.Timedelta(days=ref_days), end + pd.Timedelta(days=ref_days))
     core = set(months_between(start, end))
     for y, m in want:
         if (y, m) in covered:
+            continue
+        if offline:
+            if (y, m) in core:
+                raise FileNotFoundError(f"--offline: month {y}-{m:02d} is in the window but not in the files")
+            print(f"[load] offline: reference month {y}-{m:02d} skipped", file=sys.stderr)
             continue
         try:
             df, meta, st = bsrn_io.get_month(code, y, m)
@@ -329,11 +335,12 @@ def main():
                     help="median: SZA-matched median of the clearest days; fit: smooth clear-sky fit to their clear minutes")
     ap.add_argument("--context-hours", type=float, default=12, help="hours before start included in plot/moisture context")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--offline", action="store_true", help="never contact PANGAEA; use only the months in --files")
     a = ap.parse_args()
 
     start, end = pd.Timestamp(a.start), pd.Timestamp(a.end)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    df, metas, st = load(a.station, start, end, a.files, a.ref_days)
+    df, metas, st = load(a.station, start, end, a.files, a.ref_days, a.offline)
     for _c in ("DIR", "DIF", "SWD"):
         if _c not in df.columns:
             df[_c] = np.nan  # component not delivered (e.g. DOM 2022: pyrheliometer failure)

@@ -191,8 +191,17 @@ def load_export_csvs(paths: list[Path]) -> tuple[pd.DataFrame, dict]:
         d.columns = [_map_col(c) for c in d.columns]
         d = _finish(d)
         frames.append(d)
-    df = frames[0]
-    for d in frames[1:]:
+    # Files with the same column set are the same logical record for different months: stack rows.
+    # Different column sets (LR0100 vs LR0300) are joined side by side.
+    groups: dict[frozenset, list[pd.DataFrame]] = {}
+    for d in frames:
+        groups.setdefault(frozenset(d.columns), []).append(d)
+    stacked = []
+    for g in groups.values():
+        d = pd.concat(g).sort_index()
+        stacked.append(d[~d.index.duplicated(keep="first")])
+    df = stacked[0]
+    for d in stacked[1:]:
         df = df.join(d[[c for c in d.columns if c not in df.columns]], how="outer")
     return df, {"source": "csv-export", "file": ", ".join(map(str, paths)), "citation": "", "doi": ""}
 

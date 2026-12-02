@@ -34,3 +34,6 @@ desktop.ini
 /milestones.md
 /project.md
 /start-download.md
+
+# Built Claude skill zip (upload artifact, not source).
+skill/dist/

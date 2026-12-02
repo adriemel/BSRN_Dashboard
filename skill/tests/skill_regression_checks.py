@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Regression checks for the bsrn-event-analysis Claude skill (skill/bsrn-event-analysis).
+
+Run before proposing or merging any change to the skill:
+
+    python skill/tests/skill_regression_checks.py            # offline checks (seconds)
+    python skill/tests/skill_regression_checks.py --online   # plus PANGAEA station-month checks (minutes)
+
+Offline:
+  1. vendored .dat parser identical to tools/qc-graphs/bsrn_qc.py
+  2. QC port flags identical to the dashboard's run_qc_checks on input/tat0426.dat
+  3. CSV exports of several months are stacked, record types merged, missing columns tolerated
+
+Online (fetches published months from PANGAEA, no data stored in the repo):
+  4. five station-months from the event log WITHOUT tracker problems must not produce
+     tracker 'confirmed'/'probable' days or any 'remove' action
+  5. known clear-sky closure steps must be found (RUN 2025 post-cyclone, GOB 10 Aug 2026)
+
+Add a positive tracker case (e.g. SEL Jul-Sep 2026) to ONLINE_CASES once it is published.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import importlib.util
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SKILL_SCRIPTS = PROJECT_ROOT / "skill" / "bsrn-event-analysis" / "scripts"
+UPSTREAM_QC = PROJECT_ROOT / "tools" / "qc-graphs" / "bsrn_qc.py"
+VENDORED = SKILL_SCRIPTS / "vendor" / "bsrn_dat_parser.py"
+FIXTURE = PROJECT_ROOT / "input" / "tat0426.dat"
+
+# station, start, end (exclusive), expected closure steps: (series, between, sign) that must be present
+ONLINE_CASES = [
+    ("GOB", "2026-08-01", "2026-09-01", [("PM", "2026-08-09 / 2026-08-10", +1)]),  # GOB_20260813_event.md
+    ("GIM", "2026-07-01", "2026-08-01", []),  # smoke; dataset without sd columns (used to crash)
+    ("PAR", "2026-08-01", "2026-09-01", []),  # convective showers
+    ("IZA", "2026-08-01", "2026-09-01", []),  # eclipse, dust
+    ("RUN", "2025-02-15", "2025-03-15", [("AM", "2025-02-21 / 2025-03-02", +1),   # post-cyclone DIR deficit
+                                          ("AM", "2025-03-05 / 2025-03-06", -1)]),  # realignment/cleaning 6 Mar
+]
+
+
+def load_module(name: str, path: Path):
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _top_level(path: Path) -> dict[str, str]:
+    out = {}
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            out[node.name] = ast.dump(node)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    out[target.id] = ast.dump(node.value)
+    return out
+
+
+def test_vendored_parser_in_sync() -> None:
+    vendored, upstream = _top_level(VENDORED), _top_level(UPSTREAM_QC)
+    assert vendored, "vendored parser defines nothing"
+    for name, dump in vendored.items():
+        assert name in upstream, f"{name} vendored but missing in {UPSTREAM_QC.name}"
+        assert upstream[name] == dump, (
+            f"{name} differs from {UPSTREAM_QC.name}: copy the upstream definition into {VENDORED.name}")
+
+
+def test_qc_port_matches_dashboard() -> None:
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    upstream = load_module("bsrn_qc_upstream", UPSTREAM_QC)
+    sys.path.insert(0, str(SKILL_SCRIPTS))
+    import bsrn_qc_port as port  # noqa: E402
+
+    df, meta = upstream.parse_dat_file(str(FIXTURE))
+    lat, lon = meta["latitude"], meta["longitude"]
+    a = upstream.run_qc_checks(upstream.compute_solar_auxiliary(df.copy(), lat, lon))
+    b = port.run_qc(port.solar_auxiliary(df.copy(), lat, lon))
+    assert float((a.SZA - b.SZA).abs().max()) == 0.0, "solar zenith angle differs from dashboard"
+    qc_cols = sorted(c for c in a.columns if c.endswith("Qc"))
+    assert qc_cols, "no QC columns from dashboard"
+    for col in qc_cols:
+        assert col in b, f"{col} missing in skill QC port"
+        x, y = a[col].fillna(-1).astype(int), b[col].fillna(-1).astype(int)
+        n = int((x != y).sum())
+        assert n == 0, f"{col}: {n} minutes with different flags than run_qc_checks"
+
+
+def test_csv_export_merge() -> None:
+    sys.path.insert(0, str(SKILL_SCRIPTS))
+    import bsrn_io  # noqa: E402
+
+    tmp = Path(tempfile.mkdtemp(prefix="skill_csv_"))
+    try:
+        def make(name, start, cols):
+            idx = pd.date_range(start, periods=3 * 1440, freq="1min")
+            d = pd.DataFrame({"Date/Time": idx.strftime("%Y-%m-%dT%H:%M")})
+            for c in cols:
+                d[c] = np.arange(len(idx), dtype=float)
+            path = tmp / name
+            d.to_csv(path, index=False)
+            return path
+        f1 = make("m1_LR0100.csv", "2026-07-29", ["SWD [W/m**2]", "DIR [W/m**2]", "DIF [W/m**2]"])
+        f2 = make("m2_LR0100.csv", "2026-08-01", ["SWD [W/m**2]", "DIF [W/m**2]"])  # DIR absent
+        f3 = make("m1_LR0300.csv", "2026-07-29", ["LWU [W/m**2]"])
+        df, _ = bsrn_io.load_export_csvs([f1, f2, f3])
+        assert df.index.min() == pd.Timestamp("2026-07-29") and df.index.max() == pd.Timestamp("2026-08-03 23:59")
+        assert int(df.SWD.notna().sum()) == 2 * 3 * 1440, "months not stacked"
+        assert int(df.DIR.notna().sum()) == 3 * 1440, "month without DIR mishandled"
+        assert int(df.LWU.notna().sum()) == 3 * 1440, "LR0300 not merged"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _read_tsv(path: Path) -> pd.DataFrame:
+    """scan_period writes an empty table as a bare newline."""
+    try:
+        return pd.read_csv(path, sep="\t")
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+
+
+def test_online_station_months() -> None:
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    scan = SKILL_SCRIPTS / "scan_period.py"
+    import subprocess
+
+    failures = []
+    for code, start, end, steps in ONLINE_CASES:
+        out = Path(tempfile.mkdtemp(prefix=f"skill_scan_{code}_"))
+        try:
+            r = subprocess.run([sys.executable, str(scan), "--station", code, "--start", start, "--end", end,
+                                "--no-plots", "--out", str(out)], capture_output=True, text=True, timeout=1200)
+            if r.returncode != 0:
+                failures.append(f"{code}: scan failed: {r.stderr.strip().splitlines()[-1:] or r.stdout[-300:]}")
+                continue
+            days = _read_tsv(out / "tracker_days.tsv")
+            bad = days[days["class"].isin(["confirmed", "probable"])] if len(days) else days
+            if len(bad):
+                failures.append(f"{code}: tracker false positives on {', '.join(bad.local_day)}")
+            rc = _read_tsv(out / "removal_candidates.tsv")
+            if len(rc):
+                if (rc.action == "remove").any():
+                    failures.append(f"{code}: {int((rc.action == 'remove').sum())} 'remove' rows on a clean month")
+            found = _read_tsv(out / "closure_steps.tsv")
+            if found.empty:
+                found = pd.DataFrame(columns=["series", "between", "change"])
+            for series, between, sign in steps:
+                hit = found[(found.series == series) & (found.between == between)]
+                if hit.empty or np.sign(hit.change.iloc[0]) != sign:
+                    failures.append(f"{code}: expected closure step {series} {between} ({'+' if sign > 0 else '-'}) not found")
+            print(f"  {code} {start}..{end}: ok" if not any(f.startswith(code) for f in failures) else f"  {code}: FAILED")
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+    assert not failures, "\n".join(failures)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--online", action="store_true", help="also run PANGAEA station-month checks")
+    a = ap.parse_args()
+    tests = [test_vendored_parser_in_sync, test_qc_port_matches_dashboard, test_csv_export_merge]
+    if a.online:
+        tests.append(test_online_station_months)
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"PASS {t.__name__}")
+        except Exception as e:  # report all, then fail
+            failed += 1
+            print(f"FAIL {t.__name__}: {e}")
+    print("skill regression checks passed" if not failed else f"{failed} check(s) failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

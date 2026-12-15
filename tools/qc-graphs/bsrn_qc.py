@@ -294,7 +294,8 @@ def parse_dat_file(filepath):
                         sens = float(parts[4]) if parts[4] != "ND" else 1.0
                         k0 = float(parts[5]) if parts[5] != "ND" else 0.0
                         k1 = float(parts[6]) if parts[6] != "ND" else 0.0
-                        k2 = float(parts[7]) if parts[7] != "ND" else 1.0
+                        # ND -> 0 for all k, as in LR4000checker.sh (k2db: "ND" ? 0)
+                        k2 = float(parts[7]) if parts[7] != "ND" else 0.0
                         k3 = float(parts[8]) if parts[8] != "ND" else 0.0
                         f0 = float(parts[9]) if parts[9] != "ND" else 0.0
                         

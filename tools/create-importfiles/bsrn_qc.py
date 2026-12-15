@@ -305,6 +305,7 @@ def parse_dat_file(filepath):
                         lr4000_constants[wrmcid].append({
                             'sens': sens, 'k0': k0, 'k1': k1, 'k2': k2, 'k3': k3, 'f0': f0,
                             'record': "40" + directive.group(1),
+                            'wrmcid': wrmcid, 'k2_nd': parts[7] == "ND",
                         })
                     except (ValueError, IndexError):
                         continue
@@ -800,6 +801,9 @@ def _check_lw_component(df, lw_col, suffix, assignments, lr4000_constants):
 
     # Get constants for each record
     constants = valid["minute_of_month"].apply(get_constants_for_minute)
+    # Instruments in use whose @LR40xxCONST entry gives k2 as ND (read as 0):
+    # the full equation then lacks the σ·Tb⁴ term and differs by ~300–550 W/m².
+    k2_nd_wrmcids = sorted({c["wrmcid"] for c in constants if c.get("k2_nd")})
     for k in ("k0", "k1", "k2", "k3"):
         valid[k] = constants.apply(lambda c, k=k: c[k])
 
@@ -817,6 +821,7 @@ def _check_lw_component(df, lw_col, suffix, assignments, lr4000_constants):
         "n_missing": len(df) - len(valid),
         "pct_missing": 100 * (len(df) - len(valid)) / len(df) if len(df) > 0 else 0,
         "has_full": False,  # Will update below
+        "k2_nd_wrmcids": k2_nd_wrmcids,
         # Simple equation results
         "simple_max_diff": diff_simple.loc[max_diff_simple_idx],
         "simple_max_diff_time": (max_diff_simple_idx.strftime("%Y-%m-%d %H:%M")
@@ -1527,6 +1532,11 @@ Uncalibrated estimate. The large offset (≈ σ·Tb⁴ ≈ 430–550 W/m²) is e
 <tr><td><strong>Max difference (simple)</strong></td><td>{{ '%.2f'|format(c.simple_max_diff) }} W/m² at {{ c.simple_max_diff_time }}</td></tr>
 </table>
 
+{% if c.k2_nd_wrmcids %}
+<p style="margin: 0.75rem 0; padding: 0.6rem 0.8rem; background: #fff7ed; border-left: 4px solid #ea580c; color: #7c2d12; font-size: 0.9rem; max-width: 800px;">
+<strong>⚠ k2 missing:</strong> @LR{{ c.lr_record[2:] }}CONST gives k2 = ND for instrument {{ c.k2_nd_wrmcids|join(', ') }}. As in LR4000checker.sh, ND is read as 0, so the full equation lacks the σ·Tb⁴ term and a large difference (several hundred W/m²) is expected. The station should declare k2 (1.0 if no other constant is used).
+</p>
+{% endif %}
 {% if c.has_full %}
 <h4 style="font-size: 1.0rem; margin-top: 1rem; margin-bottom: 0.5rem;">Full Equation: k0 + Uemf·(1 + k1·σ·Tb³) + k2·σ·Tb⁴{% if c.full_needs_dome %} − k3·σ·(Td⁴ − Tb⁴){% endif %}</h4>
 <p style="margin-bottom: 0.5rem; color: #64748b; font-size: 0.85rem; font-style: italic;">
@@ -1827,6 +1837,9 @@ def process_one_file(filepath, output_dir):
             print(f"          Simple eq. max diff: {c['simple_max_diff']:.2f} W/m² at {c['simple_max_diff_time']}")
             if c['has_full']:
                 print(f"          Full eq. max diff: {c['full_max_diff']:.2f} W/m² at {c['full_max_diff_time']}")
+            if c.get('k2_nd_wrmcids'):
+                print(f"          WARNING: k2 = ND (read as 0) for instrument(s) "
+                      f"{', '.join(map(str, c['k2_nd_wrmcids']))}: full eq. lacks the σ·Tb⁴ term")
     else:
         lr4000_report = None
         print("  [2b]  No LR40xx data available")
@@ -2004,6 +2017,9 @@ def run_notebook(filepath, output_dir=None, save_html=True, show_plots=True,
             print(f"  Simple eq. max diff = {c['simple_max_diff']:.2f} W/m²")
             if c['has_full']:
                 print(f"  Full eq. max diff = {c['full_max_diff']:.2f} W/m²")
+            if c.get('k2_nd_wrmcids'):
+                print(f"  WARNING: k2 = ND (read as 0) for instrument(s) "
+                      f"{', '.join(map(str, c['k2_nd_wrmcids']))}: full eq. lacks the σ·Tb⁴ term")
 
     # 3. QC
     print("Running quality checks...")

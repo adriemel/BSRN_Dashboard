@@ -674,6 +674,22 @@ def _minima_table_html(df):
     </table>"""
 
 
+def _k2_nd_warning(component):
+    """Warning box if an instrument's @LR40xxCONST entry gives k2 = ND (read as 0)."""
+    ids = component.get("k2_nd_wrmcids")
+    if not ids:
+        return ""
+    return (
+        "<p style='margin:0.5rem 0; padding:0.6rem 0.8rem; background:#fff7ed; "
+        "border-left:4px solid #ea580c; color:#7c2d12; font-size:0.9rem; max-width:800px;'>"
+        f"<strong>⚠ k2 missing:</strong> @LR{component['lr_record'][2:]}CONST gives k2 = ND "
+        f"for instrument {', '.join(map(str, ids))}. As in LR4000checker.sh, ND is read as 0, "
+        "so the full equation lacks the σ·Tb⁴ term and a large difference (several hundred "
+        "W/m²) is expected. The station should declare k2 (1.0 if no other constant is used)."
+        "</p>"
+    )
+
+
 def _lr4000_stats_table(lr4000):
     rows = [
         ("Equation",       "Simple",
@@ -792,6 +808,7 @@ def generate_interactive_report(df, metadata, qc_summary, output_path,
         component_html = "".join(
             f"<h3 style='margin:1rem 0 0.4rem 0;'>{c['label']}: "
             f"{c['data_record']} vs. {c['lr_record']}</h3>"
+            f"{_k2_nd_warning(c)}"
             f"{_lr4000_stats_table(c)}"
             for c in lr4000_report.get("components", [lr4000_report])
         )

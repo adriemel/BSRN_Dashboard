@@ -770,16 +770,17 @@ def _check_lw_component(df, lw_col, suffix, assignments, lr4000_constants):
     default_constants = {'sens': 1.0, 'k0': 0.0, 'k1': 0.0, 'k2': 0.0, 'k3': 0.0, 'f0': 0.0}
     sorted_assignments = sorted(assignments)
 
-    # Function to get constants for a given minute of the month
-    def get_constants_for_minute(minute_of_month):
-        # Find which instrument was active at this time
+    # Instrument (LR0009) active at a given minute of the month, or None
+    def active_wrmcid_for_minute(minute_of_month):
         active_wrmcid = None
         for start_min, wrmcid in sorted_assignments:
             if minute_of_month >= start_min:
                 active_wrmcid = wrmcid
             else:
                 break
+        return active_wrmcid
 
+    def get_constants_for_wrmcid(active_wrmcid):
         if active_wrmcid and active_wrmcid in lr4000_constants:
             # Use the last (most recent) set of constants for this instrument
             return lr4000_constants[active_wrmcid][-1]
@@ -800,7 +801,13 @@ def _check_lw_component(df, lw_col, suffix, assignments, lr4000_constants):
     )
 
     # Get constants for each record
-    constants = valid["minute_of_month"].apply(get_constants_for_minute)
+    active = valid["minute_of_month"].apply(active_wrmcid_for_minute)
+    constants = active.apply(get_constants_for_wrmcid)
+    # Instruments in use without any @LR40xxCONST entry (all constants read as 0,
+    # so the full equation reduces to Uemf), and minutes without an LR0009 instrument
+    missing_const_wrmcids = sorted({w for w in active.dropna().unique()
+                                    if w not in lr4000_constants})
+    n_no_instrument = int(active.isna().sum())
     # Instruments in use whose @LR40xxCONST entry gives k2 as ND (read as 0):
     # the full equation then lacks the σ·Tb⁴ term and differs by ~300–550 W/m².
     k2_nd_wrmcids = sorted({c["wrmcid"] for c in constants if c.get("k2_nd")})
@@ -822,6 +829,8 @@ def _check_lw_component(df, lw_col, suffix, assignments, lr4000_constants):
         "pct_missing": 100 * (len(df) - len(valid)) / len(df) if len(df) > 0 else 0,
         "has_full": False,  # Will update below
         "k2_nd_wrmcids": k2_nd_wrmcids,
+        "missing_const_wrmcids": [int(w) for w in missing_const_wrmcids],
+        "n_no_instrument": n_no_instrument,
         # Simple equation results
         "simple_max_diff": diff_simple.loc[max_diff_simple_idx],
         "simple_max_diff_time": (max_diff_simple_idx.strftime("%Y-%m-%d %H:%M")
@@ -1532,6 +1541,14 @@ Uncalibrated estimate. The large offset (≈ σ·Tb⁴ ≈ 430–550 W/m²) is e
 <tr><td><strong>Max difference (simple)</strong></td><td>{{ '%.2f'|format(c.simple_max_diff) }} W/m² at {{ c.simple_max_diff_time }}</td></tr>
 </table>
 
+{% if c.missing_const_wrmcids or c.n_no_instrument %}
+<p style="margin: 0.75rem 0; padding: 0.6rem 0.8rem; background: #fff7ed; border-left: 4px solid #ea580c; color: #7c2d12; font-size: 0.9rem; max-width: 800px;">
+<strong>⚠ Constants missing:</strong>
+{% if c.missing_const_wrmcids %}No @LR{{ c.lr_record[2:] }}CONST entry for instrument {{ c.missing_const_wrmcids|join(', ') }} (listed in LR0009).{% endif %}
+{% if c.n_no_instrument %}No LR0009 instrument for rad. quantity {{ c.rad_quantity }} during {{ c.n_no_instrument }} minute(s).{% endif %}
+As in LR4000checker.sh, all constants are then read as 0, so the full equation reduces to Uemf and a large difference (several hundred W/m²) is expected. Check that the wrmcid in @LR{{ c.lr_record[2:] }}CONST matches LR0009.
+</p>
+{% endif %}
 {% if c.k2_nd_wrmcids %}
 <p style="margin: 0.75rem 0; padding: 0.6rem 0.8rem; background: #fff7ed; border-left: 4px solid #ea580c; color: #7c2d12; font-size: 0.9rem; max-width: 800px;">
 <strong>⚠ k2 missing:</strong> @LR{{ c.lr_record[2:] }}CONST gives k2 = ND for instrument {{ c.k2_nd_wrmcids|join(', ') }}. As in LR4000checker.sh, ND is read as 0, so the full equation lacks the σ·Tb⁴ term and a large difference (several hundred W/m²) is expected. The station should declare k2 (1.0 if no other constant is used).
@@ -1837,6 +1854,11 @@ def process_one_file(filepath, output_dir):
             print(f"          Simple eq. max diff: {c['simple_max_diff']:.2f} W/m² at {c['simple_max_diff_time']}")
             if c['has_full']:
                 print(f"          Full eq. max diff: {c['full_max_diff']:.2f} W/m² at {c['full_max_diff_time']}")
+            if c.get('missing_const_wrmcids'):
+                print(f"          WARNING: no @{c['lr_record']}CONST constants for instrument(s) "
+                      f"{', '.join(map(str, c['missing_const_wrmcids']))}: all k read as 0")
+            if c.get('n_no_instrument'):
+                print(f"          WARNING: no LR0009 instrument for {c['n_no_instrument']} minute(s): all k read as 0")
             if c.get('k2_nd_wrmcids'):
                 print(f"          WARNING: k2 = ND (read as 0) for instrument(s) "
                       f"{', '.join(map(str, c['k2_nd_wrmcids']))}: full eq. lacks the σ·Tb⁴ term")
@@ -2017,6 +2039,11 @@ def run_notebook(filepath, output_dir=None, save_html=True, show_plots=True,
             print(f"  Simple eq. max diff = {c['simple_max_diff']:.2f} W/m²")
             if c['has_full']:
                 print(f"  Full eq. max diff = {c['full_max_diff']:.2f} W/m²")
+            if c.get('missing_const_wrmcids'):
+                print(f"  WARNING: no @{c['lr_record']}CONST constants for instrument(s) "
+                      f"{', '.join(map(str, c['missing_const_wrmcids']))}: all k read as 0")
+            if c.get('n_no_instrument'):
+                print(f"  WARNING: no LR0009 instrument for {c['n_no_instrument']} minute(s): all k read as 0")
             if c.get('k2_nd_wrmcids'):
                 print(f"  WARNING: k2 = ND (read as 0) for instrument(s) "
                       f"{', '.join(map(str, c['k2_nd_wrmcids']))}: full eq. lacks the σ·Tb⁴ term")

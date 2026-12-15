@@ -674,14 +674,35 @@ def _minima_table_html(df):
     </table>"""
 
 
+_WARN_STYLE = ("margin:0.5rem 0; padding:0.6rem 0.8rem; background:#fff7ed; "
+               "border-left:4px solid #ea580c; color:#7c2d12; font-size:0.9rem; max-width:800px;")
+
+
 def _k2_nd_warning(component):
-    """Warning box if an instrument's @LR40xxCONST entry gives k2 = ND (read as 0)."""
+    """Warning boxes for missing calibration constants (no entry, or k2 = ND)."""
+    html = ""
+    missing = component.get("missing_const_wrmcids")
+    n_none = component.get("n_no_instrument")
+    rec = component["lr_record"][2:]
+    if missing or n_none:
+        parts = []
+        if missing:
+            parts.append(f"No @LR{rec}CONST entry for instrument {', '.join(map(str, missing))} "
+                         "(listed in LR0009).")
+        if n_none:
+            parts.append(f"No LR0009 instrument for rad. quantity {component['rad_quantity']} "
+                         f"during {n_none} minute(s).")
+        html += (
+            f"<p style='{_WARN_STYLE}'><strong>⚠ Constants missing:</strong> {' '.join(parts)} "
+            "As in LR4000checker.sh, all constants are then read as 0, so the full equation "
+            "reduces to Uemf and a large difference (several hundred W/m²) is expected. "
+            f"Check that the wrmcid in @LR{rec}CONST matches LR0009.</p>"
+        )
     ids = component.get("k2_nd_wrmcids")
     if not ids:
-        return ""
-    return (
-        "<p style='margin:0.5rem 0; padding:0.6rem 0.8rem; background:#fff7ed; "
-        "border-left:4px solid #ea580c; color:#7c2d12; font-size:0.9rem; max-width:800px;'>"
+        return html
+    return html + (
+        f"<p style='{_WARN_STYLE}'>"
         f"<strong>⚠ k2 missing:</strong> @LR{component['lr_record'][2:]}CONST gives k2 = ND "
         f"for instrument {', '.join(map(str, ids))}. As in LR4000checker.sh, ND is read as 0, "
         "so the full equation lacks the σ·Tb⁴ term and a large difference (several hundred "

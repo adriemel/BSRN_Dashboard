@@ -20,6 +20,7 @@ Author: Built for Amelie / BSRN network
 import sys
 import os
 import glob
+import re
 import datetime as dt
 import base64
 import io
@@ -247,21 +248,24 @@ def parse_dat_file(filepath):
                 pi_name = ' '.join(name_parts).strip()
                 break
 
-    # --- Parse *U0003 or *C0003: @LR4000_CONST directives ---
-    lr4000_constants = {}  # {wrmcid: [{sens, k0, k1, k2, k3, f0}, ...]}
+    # --- Parse *U0003 or *C0003: @LR4000CONST, @LR4010CONST, @LR4030CONST directives ---
+    # All directives go into one table keyed by wrmcid, like lr0003.dat in
+    # LR4000checker.sh; 'record' notes which directive an entry came from.
+    lr4000_constants = {}  # {wrmcid: [{sens, k0, k1, k2, k3, f0, record}, ...]}
     block_0003 = "*U0003" if "*U0003" in blocks else ("*C0003" if "*C0003" in blocks else None)
     if block_0003:
         idx = blocks[block_0003]
-        # Scan through LR0003 looking for @LR4000_CONST lines
-        for j in range(idx + 1, min(idx + 200, len(lines))):  # Check up to 200 lines
+        # Scan through LR0003 (up to the next block) looking for @LR40xxCONST lines
+        for j in range(idx + 1, len(lines)):
             line = lines[j].strip()
             if line.startswith("*"):
                 break  # Next block started
             # Remove '|' and tabs before matching: some stations (e.g. LRC) pad
             # LR0003 lines with '|' characters, also in front of the directive.
             line = line.replace('|', '').replace('\t', '').strip()
-            if line.startswith("@LR4000CONST"):
-                # Format: @LR4000CONST, serial, wrmcid, cert, sens, k0, k1, k2, k3, f0
+            directive = re.match(r"@LR40(00|10|30)CONST", line)
+            if directive:
+                # Format: @LR40xxCONST, serial, wrmcid, cert, sens, k0, k1, k2, k3, f0
                 # A record may be continued with '&' over up to three lines
                 # (LR4000checker.sh 2026-12-14: zgrep -A2, filters for '&' and '|'), e.g.
                 #   @LR4000CONST,33974F3,39040,CAL_XXX,&    |
@@ -276,7 +280,11 @@ def parse_dat_file(filepath):
                         continue
                     if cont.startswith('*') or cont.startswith('@'):
                         break  # next block or next directive: record is truncated
-                    raw = raw[:-1].rstrip() + cont
+                    head = raw[:-1].rstrip()
+                    # An '&' sits between two fields: insert the comma if the
+                    # station left it out (otherwise two fields would merge)
+                    sep = '' if head.endswith(',') or cont.startswith(',') else ','
+                    raw = head + sep + cont
                 # Drop every remaining '&' and spaces, as the reference script does
                 raw = raw.replace('&', '').replace(' ', '')
                 parts = [p.strip() for p in raw.split(',')]
@@ -294,7 +302,8 @@ def parse_dat_file(filepath):
                         if wrmcid not in lr4000_constants:
                             lr4000_constants[wrmcid] = []
                         lr4000_constants[wrmcid].append({
-                            'sens': sens, 'k0': k0, 'k1': k1, 'k2': k2, 'k3': k3, 'f0': f0
+                            'sens': sens, 'k0': k0, 'k1': k1, 'k2': k2, 'k3': k3, 'f0': f0,
+                            'record': "40" + directive.group(1),
                         })
                     except (ValueError, IndexError):
                         continue
@@ -307,7 +316,7 @@ def parse_dat_file(filepath):
     block_0009 = "*C0009" if "*C0009" in blocks else ("*U0009" if "*U0009" in blocks else None)
     if block_0009:
         idx = blocks[block_0009]
-        for j in range(idx + 1, min(idx + 50, len(lines))):
+        for j in range(idx + 1, len(lines)):
             line = lines[j].strip()
             if line.startswith("*"):
                 break
@@ -421,47 +430,12 @@ def parse_dat_file(filepath):
             except (ValueError, IndexError):
                 continue
 
-    # --- Parse *C4000 or *U4000: LR4000 pyrgeometer dome/body temperatures ---
-    # Format: 1 line per record
-    #   day  minute  td1_down td2_down td3_down tb_down Uemf_down td1_up td2_up td3_up tb_up Uemf_up
-    c4000_data = {}
-    block_4000 = "*C4000" if "*C4000" in blocks else ("*U4000" if "*U4000" in blocks else None)
-    has_lr4000 = block_4000 is not None
-    if has_lr4000:
-        start = blocks[block_4000] + 1
-        end = len(lines)
-        for i in range(start, len(lines)):
-            if lines[i].strip().startswith("*"):
-                end = i
-                break
+    # --- Parse *C4000/*C4010/*C4030 (or *U...): pyrgeometer dome/body temperatures ---
+    lr40xx_data = {rec: _parse_lr40xx_block(lines, blocks, rec) for rec in ("4000", "4010", "4030")}
+    has_lr4000 = lr40xx_data["4000"] is not None
 
-        for i in range(start, end):
-            line = lines[i].strip()
-            if not line or line.startswith("*"):
-                continue
-            p = line.split()
-            try:
-                day = int(p[0])
-                minute = int(p[1])
-                # Downwelling: td1, td2, td3, tb, Uemf (positions 2-6)
-                td_down = [float(p[2]), float(p[3]), float(p[4])]
-                tb_down = float(p[5])
-                uemf_down = float(p[6])
-                # Upwelling: td1, td2, td3, tb, Uemf (positions 7-11) - if available
-                td_up = None
-                tb_up = None
-                uemf_up = None
-                if len(p) >= 12:
-                    td_up = [float(p[7]), float(p[8]), float(p[9])]
-                    tb_up = float(p[10])
-                    uemf_up = float(p[11])
-                
-                c4000_data[(day, minute)] = {
-                    "td_down": td_down, "tb_down": tb_down, "uemf_down": uemf_down,
-                    "td_up": td_up, "tb_up": tb_up, "uemf_up": uemf_up
-                }
-            except (ValueError, IndexError):
-                continue
+    # --- Parse *C3010/*C3030 (or *U...): LWD/LWU at 10 m and 30 m ---
+    lr30xx_data = {rec: _parse_lr30xx_block(lines, blocks, rec) for rec in ("3010", "3030")}
 
     # --- Build DataFrame ---
     if not c0100_data:
@@ -526,43 +500,99 @@ def parse_dat_file(filepath):
     metadata["has_lr4000"] = has_lr4000
     metadata["n_records"] = len(df)
 
-    # Merge LR4000 data if present
-    if has_lr4000 and c4000_data:
-        # Add LR4000 columns to dataframe
-        td1_down_vals, td2_down_vals, td3_down_vals = [], [], []
-        tb_down_vals, uemf_down_vals = [], []
-        
-        for idx_dt in df.index:
-            day = idx_dt.day
-            minute = idx_dt.hour * 60 + idx_dt.minute
-            key = (day, minute)
-            if key in c4000_data:
-                td_down = c4000_data[key]["td_down"]
-                td1_down_vals.append(td_down[0])
-                td2_down_vals.append(td_down[1])
-                td3_down_vals.append(td_down[2])
-                tb_down_vals.append(c4000_data[key]["tb_down"])
-                uemf_down_vals.append(c4000_data[key]["uemf_down"])
-            else:
-                td1_down_vals.append(np.nan)
-                td2_down_vals.append(np.nan)
-                td3_down_vals.append(np.nan)
-                tb_down_vals.append(np.nan)
-                uemf_down_vals.append(np.nan)
-        
-        df["td1_down"] = td1_down_vals
-        df["td2_down"] = td2_down_vals
-        df["td3_down"] = td3_down_vals
-        df["tb_down"] = tb_down_vals
-        df["uemf_down"] = uemf_down_vals
-        
-        # Clean LR4000 missing values (-999, -99.9)
-        for col in ["td1_down", "td2_down", "td3_down"]:
-            df.loc[df[col] <= -99, col] = np.nan
-        for col in ["tb_down", "uemf_down"]:
+    # Merge LR3010/LR3030 longwave data (columns LWD_10m, LWU_10m, LWD_30m, LWU_30m)
+    for rec, suffix in (("3010", "_10m"), ("3030", "_30m")):
+        data = lr30xx_data[rec]
+        if not data:
+            continue
+        keys = [(d.day, d.hour * 60 + d.minute) for d in df.index]
+        for i, base in enumerate(("LWD", "LWU")):
+            col = base + suffix
+            df[col] = [data[k][i] if k in data else np.nan for k in keys]
             df.loc[df[col] <= -999, col] = np.nan
+    metadata["has_lr3010"] = bool(lr30xx_data["3010"])
+    metadata["has_lr3030"] = bool(lr30xx_data["3030"])
+
+    # Merge LR4000/LR4010/LR4030 data. Columns: td1_down, ..., uemf_up for LR4000,
+    # the same names with suffix _10m / _30m for LR4010 / LR4030.
+    for rec, suffix in (("4000", ""), ("4010", "_10m"), ("4030", "_30m")):
+        data = lr40xx_data[rec]
+        metadata[f"has_lr{rec}"] = data is not None
+        if not data:
+            continue
+        keys = [(d.day, d.hour * 60 + d.minute) for d in df.index]
+        for direction in ("down", "up"):
+            if not any(data[k][direction] is not None for k in data):
+                continue  # e.g. LR4000 without the upwelling part
+            for i, name in enumerate(("td1", "td2", "td3", "tb", "uemf")):
+                col = f"{name}_{direction}{suffix}"
+                df[col] = [data[k][direction][i] if k in data and data[k][direction] is not None
+                           else np.nan for k in keys]
+                # Missing values: -99.9 for temperatures, -999 for Uemf
+                df.loc[df[col] <= (-99 if name.startswith("td") else -999), col] = np.nan
 
     return df, metadata
+
+
+def _find_block(lines, blocks, rec):
+    """Return (start, end) line indices of the data of *C<rec> or *U<rec>, or None."""
+    key = f"*C{rec}" if f"*C{rec}" in blocks else (f"*U{rec}" if f"*U{rec}" in blocks else None)
+    if key is None:
+        return None
+    start = blocks[key] + 1
+    end = len(lines)
+    for i in range(start, len(lines)):
+        if lines[i].strip().startswith("*"):
+            end = i
+            break
+    return start, end
+
+
+def _parse_lr40xx_block(lines, blocks, rec):
+    """
+    Parse an LR4000/LR4010/LR4030 block (all share one format, 1 line per record):
+        day minute td1_down td2_down td3_down tb_down Uemf_down td1_up td2_up td3_up tb_up Uemf_up
+    Returns {(day, minute): {"down": (td1, td2, td3, tb, uemf), "up": (...) or None}},
+    or None if the block is absent.
+    """
+    span = _find_block(lines, blocks, rec)
+    if span is None:
+        return None
+    data = {}
+    for i in range(*span):
+        p = lines[i].split()
+        if not p:
+            continue
+        try:
+            day, minute = int(p[0]), int(p[1])
+            down = tuple(float(x) for x in p[2:7])
+            up = tuple(float(x) for x in p[7:12]) if len(p) >= 12 else None
+            if len(down) == 5:
+                data[(day, minute)] = {"down": down, "up": up}
+        except ValueError:
+            continue
+    return data
+
+
+def _parse_lr30xx_block(lines, blocks, rec):
+    """
+    Parse LWD and LWU from an LR3010/LR3030 block. 2 lines per record:
+        Line 1: day minute SWD(mean sd min max) SWU(mean sd min max)
+        Line 2: LWD(mean sd min max) LWU(mean sd min max) T RH
+    Records are paired by position from the block start, as in LR4000checker.sh.
+    Returns {(day, minute): (LWD, LWU)}, or None if the block is absent.
+    """
+    span = _find_block(lines, blocks, rec)
+    if span is None:
+        return None
+    rows = [lines[i].split() for i in range(*span) if lines[i].strip()]
+    data = {}
+    for line1, line2 in zip(rows[0::2], rows[1::2]):
+        try:
+            data[(int(line1[0]), int(line1[1]))] = (float(line2[0]), float(line2[4]))
+        except (ValueError, IndexError):
+            continue
+    return data
 
 
 # =============================================================================
@@ -657,60 +687,92 @@ def compute_solar_auxiliary(df, lat, lon):
 # MODULE 2B: LR4000 PYRGEOMETER CHECK
 # =============================================================================
 
+# LR40xx components, as in LR4000checker.sh (radiation quantity ids from LR0009):
+#   (rad_quantity, label, column of submitted LW, LR40xx column suffix, data LR, LR40xx)
+LR40XX_COMPONENTS = [
+    (5,         "LWD",      "LWD",     "_down",     "LR0100", "LR4000"),
+    (132,       "LWU",      "LWU",     "_up",       "LR0300", "LR4000"),
+    (5001000,   "LWD 10 m", "LWD_10m", "_down_10m", "LR3010", "LR4010"),
+    (132001000, "LWU 10 m", "LWU_10m", "_up_10m",   "LR3010", "LR4010"),
+    (5003000,   "LWD 30 m", "LWD_30m", "_down_30m", "LR3030", "LR4030"),
+    (132003000, "LWU 30 m", "LWU_30m", "_up_30m",   "LR3030", "LR4030"),
+]
+
+
 def check_lr4000(df, metadata):
     """
-    Check LR4000 data: recalculate LWD from dome/body temperatures and thermopile signal.
+    Check LR4000/LR4010/LR4030 data: recalculate LW from dome/body temperatures and
+    thermopile signal, for every component of LR40XX_COMPONENTS that has both
+    submitted LW data (LR0100, LR0300, LR3010, LR3030) and LR40xx data.
 
-    Compares submitted C0100 LWD values against two recalculated values:
+    Each submitted LW value is compared against two recalculated values:
 
     1. Full equation  (L_flleq in the reference LR4000checker.sh):
-           LWD_full = k0 + Uemf·(1 + k1·σ·Tb³) + k2·σ·Tb⁴ - k3·σ·(Td⁴ - Tb⁴)
-       Calibration constants k0..k3 come from *U0003 @LR4000CONST, matched by the
-       active instrument wrmcid from *U0009.
+           LW_full = k0 + Uemf·(1 + k1·σ·Tb³) + k2·σ·Tb⁴ - k3·σ·(Td⁴ - Tb⁴)
+       Calibration constants k0..k3 come from *U0003 @LR40xxCONST, matched by the
+       instrument wrmcid active for that component in *U0009.
        If no constants are found for the active wrmcid, all constants default to 0
        — this matches the AWK reference script, where accessing an undefined array
        element returns 0 (not 1).  With k2=0 the equation reduces to:
-           LWD_full = Uemf
-       which gives near-zero differences when the wrmcid in *U0003 and *U0009 differ
-       but the station's C4000 Uemf already encodes the same value as submitted LWD.
+           LW_full = Uemf
        Expected max diff for a well-calibrated instrument: 0–2 W/m².
 
     2. Simple equation  (L_smpeq in reference, labelled "simple:U+sT4"):
-           LWD_simple = Uemf + σ·Tb⁴
-       Always shows a large offset (~σ·Tb⁴ ≈ 430–550 W/m²).  Informational only.
+           LW_simple = Uemf + σ·Tb⁴
 
-    Returns a dict with statistics if LR4000 data is present, None otherwise.
+    Returns None if no component can be checked. Otherwise a dict with
+    "components": a list of per-component result dicts (each with "label",
+    "rad_quantity", "data_record", "lr_record" and the statistics). The keys of the
+    first component (LWD from LR4000 when present) are also copied to the top level.
     """
-    if not metadata.get("has_lr4000", False):
+    lr4000_constants = metadata.get("lr4000_constants", {})
+    instrument_assignments = metadata.get("instrument_assignments", {})
+
+    components = []
+    for rad_quantity, label, lw_col, suffix, data_rec, lr_rec in LR40XX_COMPONENTS:
+        if not metadata.get(f"has_lr{lr_rec[2:]}", False):
+            continue
+        res = _check_lw_component(df, lw_col, suffix,
+                                  instrument_assignments.get(rad_quantity, []),
+                                  lr4000_constants)
+        if res is not None:
+            res.update({"label": label, "rad_quantity": rad_quantity,
+                        "data_record": data_rec, "lr_record": lr_rec})
+            components.append(res)
+
+    if not components:
         return None
+    result = dict(components[0])
+    result["components"] = components
+    return result
+
+
+def _check_lw_component(df, lw_col, suffix, assignments, lr4000_constants):
+    """Statistics of one LW component against its LR40xx record, or None."""
+    tb_col, uemf_col = "tb" + suffix, "uemf" + suffix
+    dome_cols = [f"td{i}{suffix}" for i in (1, 2, 3)]
 
     # Check if we have the required columns
-    required = ["LWD", "tb_down", "uemf_down"]
+    required = [lw_col, tb_col, uemf_col]
     if not all(col in df.columns for col in required):
         return None
 
     # Stefan-Boltzmann constant
     SIGMA = 5.67e-8  # W/(m²·K⁴)
 
-    # Get instrument assignments and constants from metadata
-    lr4000_constants = metadata.get("lr4000_constants", {})
-    instrument_assignments = metadata.get("instrument_assignments", {})
-
-    # Determine which instrument (wrmcid) to use for LWD (rad_quantity = 5)
-    lwd_assignments = instrument_assignments.get(5, [])
-
     # Default constants when the wrmcid lookup fails.
     # ALL constants default to 0 — this matches AWK's implicit behaviour for
     # undefined array elements (AWK returns 0, not 1, for unset numerics).
     # In particular k2=0, so the full equation reduces to just Uemf when no
-    # matching @LR4000CONST entry is found for the active wrmcid.
+    # matching @LR40xxCONST entry is found for the active wrmcid.
     default_constants = {'sens': 1.0, 'k0': 0.0, 'k1': 0.0, 'k2': 0.0, 'k3': 0.0, 'f0': 0.0}
+    sorted_assignments = sorted(assignments)
 
     # Function to get constants for a given minute of the month
     def get_constants_for_minute(minute_of_month):
         # Find which instrument was active at this time
         active_wrmcid = None
-        for start_min, wrmcid in sorted(lwd_assignments):
+        for start_min, wrmcid in sorted_assignments:
             if minute_of_month >= start_min:
                 active_wrmcid = wrmcid
             else:
@@ -722,50 +784,40 @@ def check_lr4000(df, metadata):
         return default_constants
 
     # Filter to valid records for simple calculation
-    valid_simple = df[["LWD", "tb_down", "uemf_down"]].copy()
-    valid_simple = valid_simple[(valid_simple["LWD"] > -900) &
-                                (valid_simple["tb_down"] > -90) &
-                                (valid_simple["uemf_down"] > -900)]
+    valid = df[required].copy()
+    valid = valid[(valid[lw_col] > -900) &
+                  (valid[tb_col] > -90) &
+                  (valid[uemf_col] > -900)]
 
-    if len(valid_simple) == 0:
+    if len(valid) == 0:
         return None
 
     # Calculate minute of month for each record
-    valid_simple["minute_of_month"] = valid_simple.index.map(
+    valid["minute_of_month"] = valid.index.map(
         lambda dt: (dt.day - 1) * 1440 + dt.hour * 60 + dt.minute
     )
 
     # Get constants for each record
-    valid_simple["constants"] = valid_simple["minute_of_month"].apply(get_constants_for_minute)
+    constants = valid["minute_of_month"].apply(get_constants_for_minute)
+    for k in ("k0", "k1", "k2", "k3"):
+        valid[k] = constants.apply(lambda c, k=k: c[k])
 
-    # Extract individual constants
-    valid_simple["k0"] = valid_simple["constants"].apply(lambda c: c['k0'])
-    valid_simple["k1"] = valid_simple["constants"].apply(lambda c: c['k1'])
-    valid_simple["k2"] = valid_simple["constants"].apply(lambda c: c['k2'])
-    valid_simple["k3"] = valid_simple["constants"].apply(lambda c: c['k3'])
+    # Uemf in LR40xx: net thermopile signal in W/m² (= U_raw / sensitivity C)
+    Tb_K = valid[tb_col] + 273.15
+    U_Wm2 = valid[uemf_col]
 
-    # Convert Celsius to Kelvin
-    Tb_K_simple = valid_simple["tb_down"] + 273.15
-
-    # Uemf in LR4000: net thermopile signal in W/m² (= U_raw / sensitivity C)
-    U_Wm2 = valid_simple["uemf_down"]
-
-    # Calculate LWD using simple equation: Uemf + σ·Tb⁴
-    LWD_simple = U_Wm2 + SIGMA * (Tb_K_simple ** 4)
-    diff_simple = LWD_simple - valid_simple["LWD"]
-
-    # Statistics for simple equation
+    # Simple equation: Uemf + σ·Tb⁴
+    diff_simple = U_Wm2 + SIGMA * (Tb_K ** 4) - valid[lw_col]
     max_diff_simple_idx = diff_simple.abs().idxmax()
-    max_diff_simple = diff_simple.loc[max_diff_simple_idx]
 
     result = {
         "n_total": len(df),
-        "n_lr4000": len(valid_simple),
-        "n_missing": len(df) - len(valid_simple),
-        "pct_missing": 100 * (len(df) - len(valid_simple)) / len(df) if len(df) > 0 else 0,
+        "n_lr4000": len(valid),
+        "n_missing": len(df) - len(valid),
+        "pct_missing": 100 * (len(df) - len(valid)) / len(df) if len(df) > 0 else 0,
         "has_full": False,  # Will update below
         # Simple equation results
-        "simple_max_diff": max_diff_simple,
+        "simple_max_diff": diff_simple.loc[max_diff_simple_idx],
         "simple_max_diff_time": (max_diff_simple_idx.strftime("%Y-%m-%d %H:%M")
                                  if pd.notna(max_diff_simple_idx) else "N/A"),
         "simple_mean_diff": diff_simple.mean(),
@@ -773,81 +825,43 @@ def check_lr4000(df, metadata):
         "simple_median_diff": diff_simple.median(),
     }
 
-    # Full equation calculation
-    # Check if any record has k3≠0 (needs dome temps for the k3 term)
-    needs_dome_temps = (valid_simple["k3"].abs() > 1e-10).any()
-
+    # Full equation. If any record has k3≠0, the dome term is needed and only
+    # records with at least one dome temperature are used.
+    needs_dome_temps = bool((valid["k3"].abs() > 1e-10).any())
     if needs_dome_temps:
-        # Check if we have dome temperatures
-        dome_cols = ["td1_down", "td2_down", "td3_down"]
-        if all(col in df.columns for col in dome_cols):
-            # Merge dome temp columns into valid_simple
-            for col in dome_cols:
-                valid_simple[col] = df.loc[valid_simple.index, col]
-
-            # Calculate mean dome temperature using only available (non-NaN) sensors.
-            # Stations often populate only td1; td2/td3 are -99.99 → NaN.
-            # Using nanmean across the three columns matches the reference LR4000checker
-            # behaviour of averaging whatever dome probes are actually present.
-            Td_mean_series = valid_simple[dome_cols].mean(axis=1, skipna=True)
-
-            # Require at least one valid dome temperature
-            valid_full = valid_simple[Td_mean_series.notna()].copy()
-            valid_full["Td_mean"] = Td_mean_series[valid_full.index]
-
-            if len(valid_full) > 0:
-                Td_mean_K = valid_full["Td_mean"] + 273.15
-                Tb_full_K = valid_full["tb_down"] + 273.15
-                U_Wm2_full = valid_full["uemf_down"]
-
-                # Full equation with dome temps (per-record constants)
-                LWD_full = (valid_full["k0"] +
-                            U_Wm2_full * (1 + valid_full["k1"] * SIGMA * (Tb_full_K ** 3)) +
-                            valid_full["k2"] * SIGMA * (Tb_full_K ** 4) -
-                            valid_full["k3"] * SIGMA * ((Td_mean_K ** 4) - (Tb_full_K ** 4)))
-
-                diff_full = LWD_full - valid_full["LWD"]
-
-                # Statistics for full equation
-                max_diff_full_idx = diff_full.abs().idxmax()
-                max_diff_full = diff_full.loc[max_diff_full_idx]
-
-                result["has_full"] = True
-                result["n_full"] = len(valid_full)
-                result["full_max_diff"] = max_diff_full
-                result["full_max_diff_time"] = (max_diff_full_idx.strftime("%Y-%m-%d %H:%M")
-                                                if pd.notna(max_diff_full_idx) else "N/A")
-                result["full_mean_diff"] = diff_full.mean()
-                result["full_std_diff"] = diff_full.std()
-                result["full_median_diff"] = diff_full.median()
-                result["full_needs_dome"] = True
+        if not all(col in df.columns for col in dome_cols):
+            return result
+        # Mean over the available dome probes (stations often fill only td1),
+        # as tmean() in the reference LR4000checker
+        Td_mean = df.loc[valid.index, dome_cols].mean(axis=1, skipna=True)
+        valid = valid[Td_mean.notna()]
+        if len(valid) == 0:
+            return result
+        Td_mean_K = Td_mean[valid.index] + 273.15
+        Tb_K = valid[tb_col] + 273.15
+        U_Wm2 = valid[uemf_col]
+        dome_term = valid["k3"] * SIGMA * ((Td_mean_K ** 4) - (Tb_K ** 4))
     else:
-        # k3=0 for all records — full equation without dome term:
-        #   LWD_full = k0 + Uemf·(1 + k1·σ·Tb³) + k2·σ·Tb⁴
-        # When constants default to 0 (lookup miss): k2=0 → LWD_full = Uemf
-        Tb_K = valid_simple["tb_down"] + 273.15
-        U_Wm2 = valid_simple["uemf_down"]
+        # k3=0 for all records: no dome term.
+        # When constants default to 0 (lookup miss): k2=0 → LW_full = Uemf
+        dome_term = 0.0
 
-        LWD_full = (valid_simple["k0"] +
-                    U_Wm2 * (1 + valid_simple["k1"] * SIGMA * (Tb_K ** 3)) +
-                    valid_simple["k2"] * SIGMA * (Tb_K ** 4))
+    LW_full = (valid["k0"] +
+               U_Wm2 * (1 + valid["k1"] * SIGMA * (Tb_K ** 3)) +
+               valid["k2"] * SIGMA * (Tb_K ** 4) -
+               dome_term)
+    diff_full = LW_full - valid[lw_col]
+    max_diff_full_idx = diff_full.abs().idxmax()
 
-        diff_full = LWD_full - valid_simple["LWD"]
-
-        # Statistics for full equation
-        max_diff_full_idx = diff_full.abs().idxmax()
-        max_diff_full = diff_full.loc[max_diff_full_idx]
-
-        result["has_full"] = True
-        result["n_full"] = len(valid_simple)
-        result["full_max_diff"] = max_diff_full
-        result["full_max_diff_time"] = (max_diff_full_idx.strftime("%Y-%m-%d %H:%M")
-                                        if pd.notna(max_diff_full_idx) else "N/A")
-        result["full_mean_diff"] = diff_full.mean()
-        result["full_std_diff"] = diff_full.std()
-        result["full_median_diff"] = diff_full.median()
-        result["full_needs_dome"] = False
-
+    result["has_full"] = True
+    result["n_full"] = len(valid)
+    result["full_max_diff"] = diff_full.loc[max_diff_full_idx]
+    result["full_max_diff_time"] = (max_diff_full_idx.strftime("%Y-%m-%d %H:%M")
+                                    if pd.notna(max_diff_full_idx) else "N/A")
+    result["full_mean_diff"] = diff_full.mean()
+    result["full_std_diff"] = diff_full.std()
+    result["full_median_diff"] = diff_full.median()
+    result["full_needs_dome"] = needs_dome_temps
     return result
 
 
@@ -1456,7 +1470,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
 <nav class="nav">
   <a href="#qc-summary">QC Summary</a>
-  {% if lr4000 %}<a href="#lr4000-check">LR4000 Check</a>{% endif %}
+  {% if lr4000 %}<a href="#lr4000-check">LR40xx Check</a>{% endif %}
   <a href="#minima">Minima</a>
   {% for name in plots.keys() %}<a href="#plot-{{ loop.index }}">{{ name }}</a> {% endfor %}
 </nav>
@@ -1487,48 +1501,51 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </table>
 
 {% if lr4000 %}
-<h2 id="lr4000-check">LR4000 Pyrgeometer Check</h2>
+<h2 id="lr4000-check">LR40xx Pyrgeometer Check</h2>
 <p style="margin-bottom: 1rem; color: #64748b; font-size: 0.9rem;">
-Comparison of submitted LWD values with recalculated values from dome/body temperatures (LR4000).
+Comparison of submitted longwave values with values recalculated from dome/body temperatures and thermopile signal (LR4000, LR4010, LR4030).
 </p>
+{% for c in lr4000.components %}
+<h3 style="font-size: 1.2rem; margin-top: 1.5rem; margin-bottom: 0.5rem;">{{ c.label }}: {{ c.data_record }} vs. {{ c.lr_record }}</h3>
 <table style="max-width: 800px;">
 <tr><th style="text-align: left;">Metric</th><th>Value</th></tr>
-<tr><td>Total records</td><td>{{ lr4000.n_total }}</td></tr>
-<tr><td>LR4000 available</td><td>{{ lr4000.n_lr4000 }} ({{ '%.1f'|format(100 - lr4000.pct_missing) }}%)</td></tr>
-<tr><td>LR4000 missing</td><td class="{{ 'flag-nonzero' if lr4000.pct_missing > 10 }}">{{ lr4000.n_missing }} ({{ '%.1f'|format(lr4000.pct_missing) }}%)</td></tr>
+<tr><td>Total records</td><td>{{ c.n_total }}</td></tr>
+<tr><td>{{ c.lr_record }} available</td><td>{{ c.n_lr4000 }} ({{ '%.1f'|format(100 - c.pct_missing) }}%)</td></tr>
+<tr><td>{{ c.lr_record }} missing</td><td class="{{ 'flag-nonzero' if c.pct_missing > 10 }}">{{ c.n_missing }} ({{ '%.1f'|format(c.pct_missing) }}%)</td></tr>
 </table>
 
-<h3 style="font-size: 1.1rem; margin-top: 1.5rem; margin-bottom: 0.5rem;">Simple Equation: Uemf + σ·Tb⁴ (informational)</h3>
+<h4 style="font-size: 1.0rem; margin-top: 1rem; margin-bottom: 0.5rem;">Simple Equation: Uemf + σ·Tb⁴ (informational)</h4>
 <p style="margin-bottom: 0.5rem; color: #64748b; font-size: 0.85rem; font-style: italic;">
 Uncalibrated estimate. The large offset (≈ σ·Tb⁴ ≈ 430–550 W/m²) is expected and not a data quality concern.
 </p>
 <table style="max-width: 800px;">
 <tr><th style="text-align: left;">Statistic</th><th>Value</th></tr>
-<tr><td>Mean difference</td><td>{{ '%.2f'|format(lr4000.simple_mean_diff) }} W/m²</td></tr>
-<tr><td>Std. deviation</td><td>{{ '%.2f'|format(lr4000.simple_std_diff) }} W/m²</td></tr>
-<tr><td>Median difference</td><td>{{ '%.2f'|format(lr4000.simple_median_diff) }} W/m²</td></tr>
-<tr><td><strong>Max difference (simple)</strong></td><td>{{ '%.2f'|format(lr4000.simple_max_diff) }} W/m² at {{ lr4000.simple_max_diff_time }}</td></tr>
+<tr><td>Mean difference</td><td>{{ '%.2f'|format(c.simple_mean_diff) }} W/m²</td></tr>
+<tr><td>Std. deviation</td><td>{{ '%.2f'|format(c.simple_std_diff) }} W/m²</td></tr>
+<tr><td>Median difference</td><td>{{ '%.2f'|format(c.simple_median_diff) }} W/m²</td></tr>
+<tr><td><strong>Max difference (simple)</strong></td><td>{{ '%.2f'|format(c.simple_max_diff) }} W/m² at {{ c.simple_max_diff_time }}</td></tr>
 </table>
 
-{% if lr4000.has_full %}
-<h3 style="font-size: 1.1rem; margin-top: 1.5rem; margin-bottom: 0.5rem;">Full Equation: k0 + Uemf·(1 + k1·σ·Tb³) + k2·σ·Tb⁴{% if lr4000.full_needs_dome %} − k3·σ·(Td⁴ − Tb⁴){% endif %}</h3>
+{% if c.has_full %}
+<h4 style="font-size: 1.0rem; margin-top: 1rem; margin-bottom: 0.5rem;">Full Equation: k0 + Uemf·(1 + k1·σ·Tb³) + k2·σ·Tb⁴{% if c.full_needs_dome %} − k3·σ·(Td⁴ − Tb⁴){% endif %}</h4>
 <p style="margin-bottom: 0.5rem; color: #64748b; font-size: 0.85rem; font-style: italic;">
-Calibrated estimate using *U0003 @LR4000CONST coefficients. Small values (0–2 W/m²) confirm consistent calibration. Large values indicate a data-quality issue.
+Calibrated estimate using *U0003 @LR{{ c.lr_record[2:] }}CONST coefficients. Small values (0–2 W/m²) confirm consistent calibration. Large values indicate a data-quality issue.
 </p>
 <table style="max-width: 800px;">
 <tr><th style="text-align: left;">Statistic</th><th>Value</th></tr>
-<tr><td>Records available</td><td>{{ lr4000.n_full }}{% if lr4000.full_needs_dome %} (with dome temps){% endif %}</td></tr>
-<tr><td>Mean difference</td><td>{{ '%.2f'|format(lr4000.full_mean_diff) }} W/m²</td></tr>
-<tr><td>Std. deviation</td><td>{{ '%.2f'|format(lr4000.full_std_diff) }} W/m²</td></tr>
-<tr><td>Median difference</td><td>{{ '%.2f'|format(lr4000.full_median_diff) }} W/m²</td></tr>
-<tr><td><strong>Max difference (full)</strong></td><td class="{{ 'flag-nonzero' if lr4000.full_max_diff|abs > 5 }}"><strong>{{ '%.2f'|format(lr4000.full_max_diff) }} W/m²</strong> at {{ lr4000.full_max_diff_time }}</td></tr>
+<tr><td>Records available</td><td>{{ c.n_full }}{% if c.full_needs_dome %} (with dome temps){% endif %}</td></tr>
+<tr><td>Mean difference</td><td>{{ '%.2f'|format(c.full_mean_diff) }} W/m²</td></tr>
+<tr><td>Std. deviation</td><td>{{ '%.2f'|format(c.full_std_diff) }} W/m²</td></tr>
+<tr><td>Median difference</td><td>{{ '%.2f'|format(c.full_median_diff) }} W/m²</td></tr>
+<tr><td><strong>Max difference (full)</strong></td><td class="{{ 'flag-nonzero' if c.full_max_diff|abs > 5 }}"><strong>{{ '%.2f'|format(c.full_max_diff) }} W/m²</strong> at {{ c.full_max_diff_time }}</td></tr>
 </table>
-{% if not lr4000.full_needs_dome %}
+{% if not c.full_needs_dome %}
 <p style="margin-top: 0.5rem; color: #64748b; font-size: 0.85rem; font-style: italic;">
 Note: k3=0, so dome temperature term not needed
 </p>
 {% endif %}
 {% endif %}
+{% endfor %}
 {% endif %}
 
 <h2 id="minima">Parameter Minima</h2>
@@ -1802,15 +1819,16 @@ def process_one_file(filepath, output_dir):
     # 2b. LR4000 check (if available)
     lr4000_report = check_lr4000(df, metadata)
     if lr4000_report:
-        print("  [2b]  LR4000 check...")
-        print(f"        LR4000 records: {lr4000_report['n_lr4000']}/{lr4000_report['n_total']} "
-              f"({lr4000_report['pct_missing']:.1f}% missing)")
-        print(f"        Simple eq. max diff: {lr4000_report['simple_max_diff']:.2f} W/m² at {lr4000_report['simple_max_diff_time']}")
-        if lr4000_report['has_full']:
-            print(f"        Full eq. max diff: {lr4000_report['full_max_diff']:.2f} W/m² at {lr4000_report['full_max_diff_time']}")
+        print("  [2b]  LR40xx check...")
+        for c in lr4000_report["components"]:
+            print(f"        {c['label']} ({c['data_record']} vs {c['lr_record']}): "
+                  f"{c['n_lr4000']}/{c['n_total']} records ({c['pct_missing']:.1f}% missing)")
+            print(f"          Simple eq. max diff: {c['simple_max_diff']:.2f} W/m² at {c['simple_max_diff_time']}")
+            if c['has_full']:
+                print(f"          Full eq. max diff: {c['full_max_diff']:.2f} W/m² at {c['full_max_diff_time']}")
     else:
         lr4000_report = None
-        print("  [2b]  No LR4000 data available")
+        print("  [2b]  No LR40xx data available")
 
     # 3. QC checks
     print("  [3/5] Running quality checks...")
@@ -1980,10 +1998,11 @@ def run_notebook(filepath, output_dir=None, save_html=True, show_plots=True,
     # 2b. LR4000 check
     lr4000_report = check_lr4000(df, metadata)
     if lr4000_report:
-        print(f"\nLR4000 Check: {lr4000_report['n_lr4000']}/{lr4000_report['n_total']} records")
-        print(f"  Simple eq. max diff = {lr4000_report['simple_max_diff']:.2f} W/m²")
-        if lr4000_report['has_full']:
-            print(f"  Full eq. max diff = {lr4000_report['full_max_diff']:.2f} W/m²")
+        for c in lr4000_report["components"]:
+            print(f"\n{c['lr_record']} Check, {c['label']}: {c['n_lr4000']}/{c['n_total']} records")
+            print(f"  Simple eq. max diff = {c['simple_max_diff']:.2f} W/m²")
+            if c['has_full']:
+                print(f"  Full eq. max diff = {c['full_max_diff']:.2f} W/m²")
 
     # 3. QC
     print("Running quality checks...")

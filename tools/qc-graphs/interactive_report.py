@@ -789,9 +789,15 @@ def generate_interactive_report(df, metadata, qc_summary, output_path,
     # ── LR4000 section (table only) ──────────────────────────────────────────
     lr4000_html = ""
     if lr4000_report:
+        component_html = "".join(
+            f"<h3 style='margin:1rem 0 0.4rem 0;'>{c['label']}: "
+            f"{c['data_record']} vs. {c['lr_record']}</h3>"
+            f"{_lr4000_stats_table(c)}"
+            for c in lr4000_report.get("components", [lr4000_report])
+        )
         lr4000_html = f"""
-        <h2 id="lr4000" style="{_SECTION_STYLE}">🔬 LR4000 Pyrgeometer Check</h2>
-        {_lr4000_stats_table(lr4000_report)}
+        <h2 id="lr4000" style="{_SECTION_STYLE}">🔬 LR40xx Pyrgeometer Check</h2>
+        {component_html}
         """
 
     # ── Full page ────────────────────────────────────────────────────────────
@@ -843,7 +849,7 @@ def generate_interactive_report(df, metadata, qc_summary, output_path,
   <a href="#missing">Missing Data</a>
   <a href="#qcsummary">QC Summary</a>
   {"<a href='#minima'>Minima</a>" if minima_html else ""}
-  {"<a href='#lr4000'>LR4000</a>" if lr4000_report else ""}
+  {"<a href='#lr4000'>LR40xx</a>" if lr4000_report else ""}
 </nav>
 <main>
   <h1>☀️ {station} &nbsp;({code}) &nbsp;·&nbsp; {period}</h1>

@@ -257,21 +257,28 @@ def parse_dat_file(filepath):
             line = lines[j].strip()
             if line.startswith("*"):
                 break  # Next block started
+            # Remove '|' and tabs before matching: some stations (e.g. LRC) pad
+            # LR0003 lines with '|' characters, also in front of the directive.
+            line = line.replace('|', '').replace('\t', '').strip()
             if line.startswith("@LR4000CONST"):
                 # Format: @LR4000CONST, serial, wrmcid, cert, sens, k0, k1, k2, k3, f0
-                # Some files use an & line-continuation: the numerical values (sens..f0)
-                # appear on the *next* line rather than on the same line.
-                # e.g.:  @LR4000CONST,33974F3,39040,CAL_XXX,&    |
-                #                    3.5, 0.00000, 0.00000, 1.00310, 7.47000, 0.00000 |
-                raw = line.rstrip().rstrip('|').rstrip()
-                if raw.endswith('&'):
-                    # Strip trailing & (and any separator chars) then grab continuation
-                    header = raw[:-1].rstrip(', ')
-                    for k in range(j + 1, min(j + 5, len(lines))):
-                        cont = lines[k].strip().rstrip('|').strip()
-                        if cont and not cont.startswith('*'):
-                            raw = header + ',' + cont
-                            break
+                # A record may be continued with '&' over up to three lines
+                # (LR4000checker.sh 2026-12-14: zgrep -A2, filters for '&' and '|'), e.g.
+                #   @LR4000CONST,33974F3,39040,CAL_XXX,&    |
+                #   3.5, 0.00000, 0.00000, &                |
+                #   1.00310, 7.47000, 0.00000               |
+                raw = line
+                k = j + 1
+                while raw.endswith('&') and k < min(j + 3, len(lines)):
+                    cont = lines[k].replace('|', '').replace('\t', '').strip()
+                    k += 1
+                    if not cont:
+                        continue
+                    if cont.startswith('*') or cont.startswith('@'):
+                        break  # next block or next directive: record is truncated
+                    raw = raw[:-1].rstrip() + cont
+                # Drop every remaining '&' and spaces, as the reference script does
+                raw = raw.replace('&', '').replace(' ', '')
                 parts = [p.strip() for p in raw.split(',')]
                 if len(parts) >= 10:
                     try:
